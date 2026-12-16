@@ -16,6 +16,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("IOKit")
             ]
-        )
+        ),
+        .testTarget(name: "LidBluetoothGuardTests", dependencies: ["LidBluetoothGuard"])
     ]
 )
