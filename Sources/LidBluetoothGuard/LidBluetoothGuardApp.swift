@@ -4,12 +4,6 @@ import Foundation
 import IOKit
 import SwiftUI
 
-private enum LidState {
-    case open
-    case closed
-    case unavailable
-}
-
 private final class BluetoothPowerController {
     private static let off: Int32 = 0
     private static let on: Int32 = 1
@@ -43,42 +37,17 @@ private final class BluetoothPowerController {
         }
     }
 
-    var isOn: Bool {
-        getPowerState?() == Self.on
-    }
-
-    private var isOff: Bool {
-        getPowerState?() == Self.off
-    }
-
-    private func turnOff() {
-        setPowerState?(Self.off)
-    }
-
-    private func turnOn() {
-        setPowerState?(Self.on)
-    }
-
-    func turnOffIfNeeded() -> Bool {
-        guard setPowerState != nil, isOn else {
-            return false
+    func read() -> Bool? {
+        guard let getPowerState, setPowerState != nil else { return nil }
+        switch getPowerState() {
+        case Self.on: return true
+        case Self.off: return false
+        default: return nil
         }
-
-        turnOff()
-        return isOff
     }
 
-    func turnOnIfNeeded() -> Bool {
-        guard setPowerState != nil else {
-            return false
-        }
-
-        guard !isOn else {
-            return true
-        }
-
-        turnOn()
-        return isOn
+    func write(_ on: Bool) {
+        setPowerState?(on ? Self.on : Self.off)
     }
 }
 
@@ -163,6 +132,10 @@ private final class ClamshellMonitor {
         onChange(Self.readState(rootDomain: rootDomain))
     }
 
+    var currentState: LidState {
+        rootDomain == 0 ? .unavailable : Self.readState(rootDomain: rootDomain)
+    }
+
     private static func readState(rootDomain: io_service_t) -> LidState {
         guard let property = IORegistryEntryCreateCFProperty(
             rootDomain,
@@ -190,73 +163,60 @@ private final class AppModel: ObservableObject {
     @Published var guardEnabled: Bool {
         didSet {
             defaults.set(guardEnabled, forKey: "guardEnabled")
-            if !guardEnabled {
-                appTurnedBluetoothOff = false
-                return
-            }
-
-            enforcePolicy(for: lastKnownLidState)
+            policy.reset()
+            if guardEnabled { reconcile() }
         }
     }
 
     @Published var restoreOnOpen: Bool {
         didSet {
             defaults.set(restoreOnOpen, forKey: "restoreOnOpen")
-            enforcePolicy(for: lastKnownLidState)
+            policy.restoreOnOpen = restoreOnOpen
         }
     }
 
     private let defaults = UserDefaults.standard
-    private let bluetooth = BluetoothPowerController()
-    private var clamshellMonitor: ClamshellMonitor?
-    private var appTurnedBluetoothOff: Bool {
-        get {
-            defaults.bool(forKey: "appTurnedBluetoothOff")
-        }
-        set {
-            defaults.set(newValue, forKey: "appTurnedBluetoothOff")
-        }
-    }
-    private var lastKnownLidState: LidState = .unavailable
+    private let policy: LidPolicy
+    private var monitor: ClamshellMonitor?
+    private var wakeObserver: NSObjectProtocol?
 
     init() {
-        guardEnabled = defaults.object(forKey: "guardEnabled") as? Bool ?? true
-        restoreOnOpen = defaults.object(forKey: "restoreOnOpen") as? Bool ?? false
-        clamshellMonitor = ClamshellMonitor { [weak self] state in
-            self?.handleLidStateChange(state)
+        let enabled = defaults.object(forKey: "guardEnabled") as? Bool ?? true
+        let restore = defaults.bool(forKey: "restoreOnOpen")
+        guardEnabled = enabled
+        restoreOnOpen = restore
+        let bluetooth = BluetoothPowerController()
+        let key = "restorePendingV2"
+        policy = LidPolicy(restoreOnOpen: restore,
+                           read: bluetooth.read, write: bluetooth.write,
+                           pending: enabled && defaults.bool(forKey: key),
+                           save: { [defaults] in defaults.set($0, forKey: key) })
+        monitor = ClamshellMonitor { [weak self] state in
+            guard let self, self.guardEnabled else { return }
+            self.policy.handle(state)
         }
+        policy.currentLid = { [weak self] in self?.monitor?.currentState ?? .unavailable }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.guardEnabled else { return }
+            self.policy.woke()
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    private func reconcile() {
+        guard guardEnabled, let monitor else { return }
+        policy.handle(monitor.currentState)
     }
 
     var menuBarImage: String {
         guardEnabled ? "power.circle" : "pause.circle"
-    }
-
-    private func handleLidStateChange(_ state: LidState) {
-        lastKnownLidState = state
-        enforcePolicy(for: state)
-    }
-
-    private func enforcePolicy(for lidState: LidState) {
-        guard guardEnabled else {
-            return
-        }
-
-        switch lidState {
-        case .closed:
-            if bluetooth.turnOffIfNeeded() {
-                appTurnedBluetoothOff = true
-            }
-
-        case .open:
-            if restoreOnOpen, appTurnedBluetoothOff {
-                if bluetooth.turnOnIfNeeded() {
-                    appTurnedBluetoothOff = false
-                }
-            }
-
-        case .unavailable:
-            break
-        }
     }
 }
 
@@ -268,6 +228,7 @@ struct LidBluetoothGuardApp: App {
         MenuBarExtra {
             Toggle("合盖时关闭蓝牙", isOn: $model.guardEnabled)
             Toggle("开盖后恢复蓝牙", isOn: $model.restoreOnOpen)
+                .disabled(!model.guardEnabled)
 
             Divider()
 
